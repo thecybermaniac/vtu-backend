@@ -332,40 +332,6 @@ class UserController extends Controller
     }
 
 
-    // ── Update points (earn or redeem) ──────────────────────────────────────────
-
-    public function updatePoints(Request $request)
-    {
-        $request->validate([
-            'points' => ['required', 'integer', 'not_in:0'],
-            'reason' => ['nullable', 'string', 'max:255'],
-        ]);
-
-        $user = $request->user();
-
-        DB::transaction(function () use ($request, $user) {
-            $freshUser = $user->newQuery()->lockForUpdate()->find($user->id);
-
-            $newPoints = $freshUser->points + $request->points;
-
-            if ($newPoints < 0) {
-                abort(422, 'Insufficient points for this operation.');
-            }
-
-            $freshUser->points = $newPoints;
-            $freshUser->save();
-
-            $user->points = $newPoints;
-        });
-
-        return response()->json([
-            'message' => $request->points > 0
-                ? 'Points credited successfully.'
-                : 'Points redeemed successfully.',
-            'points'  => $user->points,
-        ]);
-    }
-
     public function updateSettings(Request $request)
     {
         $request->validate([
