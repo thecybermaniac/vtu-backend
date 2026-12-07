@@ -46,8 +46,6 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('user/phone/verify-otp', [UserController::class, 'verifyPhoneOtp']);
 
 
-    Route::patch('user/balance', [UserController::class, 'updateBalance']);
-    Route::patch('user/points',  [UserController::class, 'updatePoints']);
     Route::patch('user/settings', [UserController::class, 'updateSettings']);
 
     Route::get('notifications',           [NotificationController::class, 'index']);

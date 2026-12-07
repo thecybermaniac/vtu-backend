@@ -2,8 +2,11 @@
 
 namespace App\Http\Controllers;
 
+use App\Exceptions\InsufficientBalanceException;
+use App\Models\Transaction;
 use App\Services\VtuNgService;
 use App\Services\WalletService;
+use App\Support\Money;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Log;
@@ -58,7 +61,7 @@ class ServicesController extends Controller
     {
         $validator = Validator::make($request->all(), [
             'phone' => 'required|string',
-            'amount' => 'required|numeric|min:50',
+            'amount' => 'required|numeric|min:50|decimal:0,2',
             'network_id' => ['required', 'string', Rule::in(self::VALID_NETWORKS)],
         ], [
             'network_id.in' => 'network_id must be one of: ' . implode(', ', self::VALID_NETWORKS),
@@ -75,6 +78,7 @@ class ServicesController extends Controller
         $user = $request->user();
         $phone = $request->input('phone');
         $amount = (float) $request->input('amount');
+        $amountKobo = Money::toKobo($request->input('amount'));
         $networkId = strtolower($request->input('network_id'));
         $serviceName = strtoupper($networkId) . ' Airtime';
 
@@ -82,13 +86,13 @@ class ServicesController extends Controller
         try {
             $walletTransaction = WalletService::debit(
                 $user,
-                $amount,
+                $amountKobo,
                 "Airtime purchase - {$phone}",
                 'airtime',
                 null,
                 $serviceName,
             );
-        } catch (\Exception $e) {
+        } catch (InsufficientBalanceException $e) {
             return response()->json([
                 'success' => false,
                 'message' => $e->getMessage(),
@@ -99,7 +103,7 @@ class ServicesController extends Controller
             $jwt = $this->vtu->getJwt();
         } catch (\Throwable $e) {
             Log::error('[airtime] JWT error: ' . $e->getMessage());
-            $this->refund($user, $amount, 'airtime', $serviceName, 'Refund - could not authenticate with airtime service');
+            $this->refund($walletTransaction, 'Refund - could not authenticate with airtime service');
             return response()->json([
                 'success' => false,
                 'message' => 'Could not authenticate with airtime service',
@@ -110,7 +114,7 @@ class ServicesController extends Controller
             $vtuResponse = $this->vtu->purchaseAirtime($jwt, $phone, $networkId, $amount);
         } catch (\Throwable $e) {
             Log::error('[airtime] vtu.ng request failed: ' . $e->getMessage());
-            $this->refund($user, $amount, 'airtime', $serviceName, 'Refund - failed to reach airtime service');
+            $this->refund($walletTransaction, 'Refund - failed to reach airtime service');
             return response()->json([
                 'success' => false,
                 'message' => 'Failed to reach airtime service. Try again.',
@@ -120,7 +124,7 @@ class ServicesController extends Controller
         Log::info('[airtime] vtu.ng response: ' . json_encode($vtuResponse));
 
         if (($vtuResponse['code'] ?? null) !== 'success') {
-            $this->refund($user, $amount, 'airtime', $serviceName, 'Refund - airtime purchase failed');
+            $this->refund($walletTransaction, 'Refund - airtime purchase failed');
             return response()->json([
                 'success' => false,
                 'message' => $vtuResponse['message'] ?? 'Airtime purchase failed',
@@ -152,7 +156,7 @@ class ServicesController extends Controller
         $validator = Validator::make($request->all(), [
             'phone' => 'required|string',
             'variation_id' => 'required',
-            'amount' => 'required|numeric|min:1',
+            'amount' => 'required|numeric|min:1|decimal:0,2',
             'network_id' => ['required', 'string', Rule::in(self::VALID_NETWORKS)],
             'plan_name' => 'nullable|string',
         ], [
@@ -170,6 +174,7 @@ class ServicesController extends Controller
         $phone = $request->input('phone');
         $variationId = (int) $request->input('variation_id');
         $amount = (float) $request->input('amount');
+        $amountKobo = Money::toKobo($request->input('amount'));
         $planName = $request->input('plan_name');
         $networkId = strtolower($request->input('network_id'));
         $serviceName = strtoupper($networkId) . ' Data' . ($planName ? " ({$planName})" : '');
@@ -177,13 +182,13 @@ class ServicesController extends Controller
         try {
             $walletTransaction = WalletService::debit(
                 $user,
-                $amount,
+                $amountKobo,
                 "Data purchase - {$phone}" . ($planName ? " ({$planName})" : ''),
                 'data',
                 null,
                 $serviceName,
             );
-        } catch (\Exception $e) {
+        } catch (InsufficientBalanceException $e) {
             return response()->json([
                 'success' => false,
                 'message' => $e->getMessage(),
@@ -194,7 +199,7 @@ class ServicesController extends Controller
             $jwt = $this->vtu->getJwt();
         } catch (\Throwable $e) {
             Log::error('[data] JWT error: ' . $e->getMessage());
-            $this->refund($user, $amount, 'data', $serviceName, 'Refund - could not authenticate with data service');
+            $this->refund($walletTransaction, 'Refund - could not authenticate with data service');
             return response()->json([
                 'success' => false,
                 'message' => 'Could not authenticate with data service',
@@ -207,7 +212,7 @@ class ServicesController extends Controller
             $vtuResponse = $this->vtu->purchaseData($jwt, $phone, $networkId, $variationId);
         } catch (\Throwable $e) {
             Log::error('[data] vtu.ng request failed: ' . $e->getMessage());
-            $this->refund($user, $amount, 'data', $serviceName, 'Refund - failed to reach data service');
+            $this->refund($walletTransaction, 'Refund - failed to reach data service');
             return response()->json([
                 'success' => false,
                 'message' => 'Failed to reach data service. Try again.',
@@ -217,7 +222,7 @@ class ServicesController extends Controller
         Log::info('[data] vtu.ng response: ' . json_encode($vtuResponse));
 
         if (($vtuResponse['code'] ?? null) !== 'success') {
-            $this->refund($user, $amount, 'data', $serviceName, 'Refund - data purchase failed');
+            $this->refund($walletTransaction, 'Refund - data purchase failed');
             return response()->json([
                 'success' => false,
                 'message' => $vtuResponse['message'] ?? 'Data purchase failed',
@@ -247,7 +252,7 @@ class ServicesController extends Controller
         $validator = Validator::make($request->all(), [
             'customer_id' => 'required|string',
             'service_id' => ['required', 'string', Rule::in(self::VALID_BETTING_PLATFORMS)],
-            'amount' => 'required|numeric',
+            'amount' => 'required|numeric|min:1|decimal:0,2',
         ], [
             'service_id.in' => 'service_id must be one of: ' . implode(', ', self::VALID_BETTING_PLATFORMS),
         ]);
@@ -263,6 +268,7 @@ class ServicesController extends Controller
         $customerId = $request->input('customer_id');
         $serviceId = $request->input('service_id');
         $amount = (float) $request->input('amount');
+        $amountKobo = Money::toKobo($request->input('amount'));
 
         try {
             $jwt = $this->vtu->getJwt();
@@ -291,13 +297,13 @@ class ServicesController extends Controller
         try {
             $walletTransaction = WalletService::debit(
                 $user,
-                $amount,
+                $amountKobo,
                 "Betting funding - {$serviceId} ({$customerId})",
                 'betting',
                 null,
                 $serviceId,
             );
-        } catch (\Exception $e) {
+        } catch (InsufficientBalanceException $e) {
             return response()->json([
                 'success' => false,
                 'message' => $e->getMessage(),
@@ -310,7 +316,7 @@ class ServicesController extends Controller
             $vtuResponse = $this->vtu->fundBettingAccount($jwt, $customerId, $serviceId, $amount);
         } catch (\Throwable $e) {
             Log::error('[betting] vtu.ng request failed: ' . $e->getMessage());
-            $this->refund($user, $amount, 'betting', $serviceId, 'Refund - failed to reach betting service');
+            $this->refund($walletTransaction, 'Refund - failed to reach betting service');
             return response()->json([
                 'success' => false,
                 'message' => 'Failed to reach betting service. Try again.',
@@ -320,7 +326,7 @@ class ServicesController extends Controller
         Log::info('[betting] vtu.ng response: ' . json_encode($vtuResponse));
 
         if (($vtuResponse['code'] ?? null) !== 'success') {
-            $this->refund($user, $amount, 'betting', $serviceId, "Refund - {$serviceId} funding failed");
+            $this->refund($walletTransaction, "Refund - {$serviceId} funding failed");
             return response()->json([
                 'success' => false,
                 'message' => $vtuResponse['message'] ?? "{$serviceId} funding failed",
@@ -350,7 +356,7 @@ class ServicesController extends Controller
             'customer_id' => 'required|string',
             'service_id' => ['required', 'string', Rule::in(self::VALID_ELECTRICITY_PROVIDERS)],
             'variation_id' => ['required', 'string', Rule::in(self::VALID_ELECTRICITY_VARIATIONS)],
-            'amount' => 'required|numeric|min:1|max:100000',
+            'amount' => 'required|numeric|min:1|max:100000|decimal:0,2',
         ], [
             'service_id.in' => 'service_id must be one of: ' . implode(', ', self::VALID_ELECTRICITY_PROVIDERS),
             'variation_id.in' => 'variation_id must be either: prepaid or postpaid',
@@ -370,6 +376,7 @@ class ServicesController extends Controller
         $serviceId = $request->input('service_id');
         $variationId = $request->input('variation_id');
         $amount = (float) $request->input('amount');
+        $amountKobo = Money::toKobo($request->input('amount'));
 
         try {
             $jwt = $this->vtu->getJwt();
@@ -408,13 +415,13 @@ class ServicesController extends Controller
         try {
             $walletTransaction = WalletService::debit(
                 $user,
-                $amount,
+                $amountKobo,
                 "Electricity purchase - {$serviceId} ({$customerId})",
                 'electricity',
                 null,
                 $serviceName,
             );
-        } catch (\Exception $e) {
+        } catch (InsufficientBalanceException $e) {
             return response()->json([
                 'success' => false,
                 'message' => $e->getMessage(),
@@ -427,7 +434,7 @@ class ServicesController extends Controller
             $vtuResponse = $this->vtu->purchaseElectricity($jwt, $customerId, $serviceId, $variationId, $amount);
         } catch (\Throwable $e) {
             Log::error('[electricity] vtu.ng request failed: ' . $e->getMessage());
-            $this->refund($user, $amount, 'electricity', $serviceName, 'Refund - failed to reach electricity service');
+            $this->refund($walletTransaction, 'Refund - failed to reach electricity service');
             return response()->json([
                 'success' => false,
                 'message' => 'Failed to reach electricity service. Try again.',
@@ -437,7 +444,7 @@ class ServicesController extends Controller
         Log::info('[electricity] vtu.ng response: ' . json_encode($vtuResponse));
 
         if (($vtuResponse['code'] ?? null) !== 'success') {
-            $this->refund($user, $amount, 'electricity', $serviceName, 'Refund - electricity purchase failed');
+            $this->refund($walletTransaction, 'Refund - electricity purchase failed');
             return response()->json([
                 'success' => false,
                 'message' => $vtuResponse['message'] ?? 'Electricity purchase failed',
@@ -469,7 +476,7 @@ class ServicesController extends Controller
         $validator = Validator::make($request->all(), [
             'customer_id' => 'required|string',
             'service_id' => ['required', 'string', Rule::in(self::VALID_TV_PLATFORMS)],
-            'amount' => 'required|numeric',
+            'amount' => 'required|numeric|min:1|decimal:0,2',
             'subscription_type' => 'nullable|string',
             'variation_id' => 'nullable|string',
         ], [
@@ -487,6 +494,7 @@ class ServicesController extends Controller
         $customerId = $request->input('customer_id');
         $serviceId = $request->input('service_id');
         $amount = (float) $request->input('amount');
+        $amountKobo = Money::toKobo($request->input('amount'));
         $subscriptionType = $request->input('subscription_type');
         $variationId = $request->input('variation_id');
 
@@ -517,13 +525,13 @@ class ServicesController extends Controller
         try {
             $walletTransaction = WalletService::debit(
                 $user,
-                $amount,
+                $amountKobo,
                 "TV subscription - {$serviceId} ({$customerId})",
                 'tv',
                 null,
                 $serviceName,
             );
-        } catch (\Exception $e) {
+        } catch (InsufficientBalanceException $e) {
             return response()->json([
                 'success' => false,
                 'message' => $e->getMessage(),
@@ -536,7 +544,7 @@ class ServicesController extends Controller
             $vtuResponse = $this->vtu->purchaseTvSubscription($jwt, $customerId, $serviceId, $variationId, $subscriptionType, $amount);
         } catch (\Throwable $e) {
             Log::error('[tv] vtu.ng request failed: ' . $e->getMessage());
-            $this->refund($user, $amount, 'tv', $serviceName, 'Refund - failed to reach TV subscription service');
+            $this->refund($walletTransaction, 'Refund - failed to reach TV subscription service');
             return response()->json([
                 'success' => false,
                 'message' => 'Failed to reach betting service. Try again.',
@@ -546,7 +554,7 @@ class ServicesController extends Controller
         Log::info('[tv] vtu.ng response: ' . json_encode($vtuResponse));
 
         if (($vtuResponse['code'] ?? null) !== 'success') {
-            $this->refund($user, $amount, 'tv', $serviceName, "Refund - {$serviceId} subscription failed");
+            $this->refund($walletTransaction, "Refund - {$serviceId} subscription failed");
             return response()->json([
                 'success' => false,
                 'message' => $vtuResponse['message'] ?? "{$serviceId} subscription failed",
@@ -637,19 +645,14 @@ class ServicesController extends Controller
      * notify since a refund isn't a fresh credit the user requested —
      * still notifies, but the message is refund-specific via $description.
      */
-    protected function refund($user, float $amount, string $category, string $serviceName, string $description): void
+    protected function refund(Transaction $original, string $description): void
     {
         try {
-            WalletService::credit(
-                $user,
-                $amount,
-                $description,
-                $category . '_refund',
-            );
+            WalletService::reverse($original, $description);
         } catch (\Throwable $e) {
             // A refund failing is serious — the user was charged with
             // nothing to show for it. Log loudly so it can be manually reconciled.
-            Log::critical("[refund] FAILED to refund {$amount} to user {$user->id} for {$serviceName}: " . $e->getMessage());
+            Log::critical("[refund] FAILED to reverse transaction {$original->id} for user {$original->user_id}: " . $e->getMessage());
         }
     }
 }
