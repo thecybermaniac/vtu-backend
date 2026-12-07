@@ -2,6 +2,7 @@
 
 namespace App\Providers;
 
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
@@ -19,6 +20,9 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
-        //
+        // A non-fillable attribute passed to fill()/update() used to be dropped
+        // without a trace (it hid the wallet bug). Fail loudly everywhere but
+        // production so it is caught in development, CI and staging.
+        Model::preventSilentlyDiscardingAttributes(! $this->app->isProduction());
     }
 }
