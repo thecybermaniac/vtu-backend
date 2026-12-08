@@ -40,7 +40,8 @@ return [
         'verify_sid' => env('TWILIO_VERIFY_SID'),
     ],
     'paystack' => [
-        'secret' => env('PAYSTACK_SECRET_KEY'),
+        'secret'       => env('PAYSTACK_SECRET_KEY'),
+        'callback_url' => env('PAYSTACK_CALLBACK_URL', 'vtuapp://paystack/callback'),
     ],
     'vtu' => [
         'username' => env('VTU_USERNAME'),

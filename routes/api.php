@@ -4,6 +4,7 @@ use App\Http\Controllers\AuthController;
 use App\Http\Controllers\NotificationController;
 use App\Http\Controllers\OnboardingController;
 use App\Http\Controllers\PaystackController;
+use App\Http\Controllers\PaystackWebhookController;
 use App\Http\Controllers\ServicesController;
 use App\Http\Controllers\TaskController;
 use App\Http\Controllers\TransactionController;
@@ -79,3 +80,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/verify-customer', [ServicesController::class, 'verifyCustomer']);
     });
 });
+
+// Paystack calls this itself, so it has no user token. The HMAC signature is
+// the authentication.
+Route::post('webhooks/paystack', [PaystackWebhookController::class, 'handle']);
