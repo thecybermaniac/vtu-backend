@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Exceptions\VendorNotSentException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 
@@ -100,66 +101,45 @@ class VtuNgService
         return $response->json();
     }
 
-    public function purchaseAirtime(string $jwt, string $phone, string $networkId, float $amount): array
+    /**
+     * POST to a vtu.ng v2 endpoint with the cached JWT and explicit timeouts.
+     *
+     * Returns ['status' => HTTP status, 'body' => decoded JSON or null].
+     * Throws VendorNotSentException if we could not even obtain a token (nothing
+     * was sent). A ConnectionException is allowed to bubble up: whether the
+     * vendor received the request is then unknown, and the caller must say so.
+     * One retry with a fresh token if the vendor rejects the JWT (nothing was
+     * processed in that case).
+     *
+     * @return array{status:int, body:?array}
+     */
+    public function request(string $path, array $payload): array
     {
-        $response = Http::withToken($jwt)->post(self::BASE_URL . '/api/v2/airtime', [
-            'request_id' => 'utill_' . random_int(0, 999999),
-            'phone' => $phone,
-            'service_id' => strtolower($networkId),
-            'amount' => $amount,
-        ]);
+        $send = function () use ($path, $payload): array {
+            try {
+                $jwt = $this->getJwt();
+            } catch (\Throwable $e) {
+                throw new VendorNotSentException('Could not authenticate with the service provider', 0, $e);
+            }
 
-        return $response->json();
-    }
+            $response = Http::withToken($jwt)
+                ->acceptJson()
+                ->connectTimeout(10)
+                ->timeout(30)
+                ->post(self::BASE_URL . $path, $payload);
 
-    public function purchaseData(string $jwt, string $phone, string $networkId, int $variationId): array
-    {
-        $response = Http::withToken($jwt)->post(self::BASE_URL . '/api/v2/data', [
-            'request_id' => 'utill_data_' . random_int(0, 999999),
-            'phone' => $phone,
-            'service_id' => strtolower($networkId),
-            'variation_id' => $variationId,
-        ]);
+            $body = $response->json();
 
-        return $response->json();
-    }
+            return ['status' => $response->status(), 'body' => is_array($body) ? $body : null];
+        };
 
-    public function fundBettingAccount(string $jwt, string $customerId, string $serviceId, float $amount): array
-    {
-        $response = Http::withToken($jwt)->post(self::BASE_URL . '/api/v2/betting', [
-            'request_id' => 'utill_betting_' . random_int(0, 999999),
-            'customer_id' => $customerId,
-            'service_id' => $serviceId,
-            'amount' => $amount,
-        ]);
+        $result = $send();
 
-        return $response->json();
-    }
+        if (in_array($result['status'], [401, 403], true) || $this->isAuthError($result['body'] ?? [])) {
+            $this->forgetJwt();
+            $result = $send();
+        }
 
-    public function purchaseElectricity(string $jwt, string $customerId, string $serviceId, string $variationId, float $amount): array
-    {
-        $response = Http::withToken($jwt)->post(self::BASE_URL . '/api/v2/electricity', [
-            'request_id' => 'utill_elec_' . now()->timestamp . '_' . random_int(0, 999999),
-            'customer_id' => $customerId,
-            'service_id' => $serviceId,
-            'variation_id' => $variationId,
-            'amount' => $amount,
-        ]);
-
-        return $response->json();
-    }
-
-    public function purchaseTvSubscription(string $jwt, string $customerId, string $serviceId, ?string $variationId, ?string $subscriptionType, float $amount): array
-    {
-        $response = Http::withToken($jwt)->post(self::BASE_URL . '/api/v2/tv', [
-            'request_id' => 'utill_tv_' . random_int(0, 999999),
-            'customer_id' => $customerId,
-            'service_id' => $serviceId,
-            'variation_id' => $variationId,
-            'subscription_type' => $subscriptionType,
-            'amount' => $amount,
-        ]);
-
-        return $response->json();
+        return $result;
     }
 }

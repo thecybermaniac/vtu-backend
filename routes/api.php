@@ -3,6 +3,8 @@
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\NotificationController;
 use App\Http\Controllers\OnboardingController;
+use App\Http\Controllers\ProductController;
+use App\Http\Controllers\PurchaseController;
 use App\Http\Controllers\PaystackController;
 use App\Http\Controllers\PaystackWebhookController;
 use App\Http\Controllers\ServicesController;
@@ -70,6 +72,9 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/verify', [PaystackController::class, 'verify']);
         Route::post('/charge', [PaystackController::class, 'chargeCard']);
     });
+
+    Route::get('products', [ProductController::class, 'index']);
+    Route::get('purchases/{reference}', [PurchaseController::class, 'show']);
 
     Route::prefix('services')->group(function () {
         Route::post('/airtime', [ServicesController::class, 'airtime']);
