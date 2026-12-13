@@ -7,6 +7,7 @@ use App\Exceptions\VendorNotSentException;
 use App\Models\Purchase;
 use App\Support\Money;
 use App\Support\VendorOutcome;
+use App\Support\Verification;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Log;
 
@@ -40,6 +41,24 @@ class VtuNgV2Gateway implements VendorGateway
     public function requery(Purchase $purchase): VendorOutcome
     {
         return $this->send('/api/v2/requery', ['request_id' => $purchase->request_id], isRequery: true);
+    }
+
+    public function verify(string $service, string $provider, string $customerId, ?string $variation = null): Verification
+    {
+        $jwt = $this->vtu->getJwt();
+        $result = $this->vtu->verifyCustomer($jwt, $customerId, $provider, $variation);
+
+        $ok = ($result['success'] ?? false) === true || ($result['code'] ?? null) === 'success';
+        $data = is_array($result['data'] ?? null) ? $result['data'] : [];
+        $name = $data['name'] ?? $data['customer_name'] ?? null;
+
+        return new Verification(
+            $ok,
+            $name ? (string) $name : null,
+            isset($result['message']) ? (string) $result['message'] : null,
+            null,
+            array_intersect_key($data, array_flip(['name', 'customer_name', 'address', 'customer_id'])),
+        );
     }
 
     // ── internals ─────────────────────────────────────────────────────────

@@ -8,8 +8,9 @@ use App\Exceptions\ServiceUnavailableException;
 use App\Http\Controllers\Concerns\RespondsWithPurchase;
 use App\Models\Product;
 use App\Services\PurchaseService;
-use App\Services\VtuNgService;
+use App\Contracts\VendorGateway;
 use App\Support\Money;
+use App\Support\Verification;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
@@ -32,7 +33,7 @@ class ServicesController extends Controller
 
     protected const VALID_BETTING_PLATFORMS = [
         '1xBet', 'BangBet', 'Bet9ja', 'BetKing', 'BetLand', 'BetLion', 'BetWay',
-        'CloudBet', 'LiveScoreBet', 'MerryBet', 'NaijaBet', 'NairaBet', 'SupaBet',
+        'CloudBet', 'LiveScoreBet', 'MerryBet', 'NaijaBet', 'NairaBet', 'SportyBet', 'SupaBet',
     ];
 
     protected const VALID_ELECTRICITY_PROVIDERS = [
@@ -46,7 +47,7 @@ class ServicesController extends Controller
     protected const VALID_TV_PLATFORMS = ['dstv', 'gotv', 'startimes'];
 
     public function __construct(
-        protected VtuNgService $vtu,
+        protected VendorGateway $vendor,
         protected PurchaseService $purchases,
     ) {}
 
@@ -139,8 +140,9 @@ class ServicesController extends Controller
         $serviceId  = $request->input('service_id');
 
         // Verify BEFORE charging anything.
-        if ($fail = $this->verifyCustomerOrFail('betting', $customerId, $serviceId, null, "Could not verify customer's account ID")) {
-            return $fail;
+        $verified = $this->verifyOrFail('betting', $customerId, $serviceId, null, "Could not verify customer's account ID");
+        if ($verified instanceof JsonResponse) {
+            return $verified;
         }
 
         return $this->place($request, [
@@ -179,8 +181,14 @@ class ServicesController extends Controller
         $serviceId  = $request->input('service_id');
         $meterType  = $request->input('variation_id');
 
-        if ($fail = $this->verifyCustomerOrFail('electricity', $customerId, $serviceId, $meterType, 'Could not verify meter/account number')) {
-            return $fail;
+        $verified = $this->verifyOrFail('electricity', $customerId, $serviceId, $meterType, 'Could not verify meter/account number');
+        if ($verified instanceof JsonResponse) {
+            return $verified;
+        }
+
+        // The DisCo can require more than our own minimum.
+        if ($verified->minAmountKobo !== null && $amountKobo < $verified->minAmountKobo) {
+            return $this->fail('The minimum purchase for this meter is ' . Money::format($verified->minAmountKobo) . '.', 400);
         }
 
         return $this->place($request, [
@@ -239,8 +247,9 @@ class ServicesController extends Controller
             }
         }
 
-        if ($fail = $this->verifyCustomerOrFail('tv', $customerId, $serviceId, null, "Could not verify customer's account ID")) {
-            return $fail;
+        $verified = $this->verifyOrFail('tv', $customerId, $serviceId, null, "Could not verify customer's account ID");
+        if ($verified instanceof JsonResponse) {
+            return $verified;
         }
 
         return $this->place($request, [
@@ -268,21 +277,25 @@ class ServicesController extends Controller
             return $fail;
         }
 
-        try {
-            $jwt = $this->vtu->getJwt();
-            $result = $this->vtu->verifyCustomer(
-                $jwt,
-                $request->input('customer_id'),
-                $request->input('service_id'),
-                $request->input('variation_id'),
-            );
-        } catch (\Throwable $e) {
-            Log::error('[verify-customer] ' . $e->getMessage());
+        $provider = $request->input('service_id');
+        $service = $this->serviceFor($provider);
 
-            return $this->fail('Could not verify customer account', 502);
+        if (! $service) {
+            return $this->fail('This provider cannot be verified.', 422);
         }
 
-        return response()->json(['success' => $this->verifySucceeded($result)] + $result);
+        $verified = $this->verifyOrFail($service, $request->input('customer_id'), $provider, $request->input('variation_id'), 'Could not verify customer account');
+        if ($verified instanceof JsonResponse) {
+            return $verified;
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => $verified->message,
+            'data'    => ['name' => $verified->name, 'customer_name' => $verified->name]
+                + $verified->details
+                + ($verified->minAmountKobo !== null ? ['minimum_amount' => Money::toNaira($verified->minAmountKobo)] : []),
+        ]);
     }
 
     // ── helpers ───────────────────────────────────────────────────────────
@@ -315,12 +328,22 @@ class ServicesController extends Controller
 
     protected function findProduct(string $service, string $provider, string $vendorCode): ?Product
     {
-        return Product::query()
+        $product = Product::query()
+            ->where('source', config('services.vtu.driver') === 'v2' ? 'v2' : 'v1') // a code only works on its own API
             ->where('service', $service)
             ->where('provider', $provider)
             ->where('vendor_code', $vendorCode)
             ->where('active', true)
             ->first();
+
+        // Never sell below what the vendor charges us.
+        if ($product && $product->cost_kobo !== null && $product->price_kobo < $product->cost_kobo) {
+            Log::warning("[catalog] product {$product->id} priced below cost ({$product->price_kobo} < {$product->cost_kobo}); refusing to sell");
+
+            return null;
+        }
+
+        return $product;
     }
 
     protected function amountOutOfRange(int $amountKobo, array $limits): ?JsonResponse
@@ -332,28 +355,35 @@ class ServicesController extends Controller
         return null;
     }
 
-    /** Pre-debit account check. Returns an error response, or null when verified. */
-    protected function verifyCustomerOrFail(string $label, string $customerId, string $serviceId, ?string $variationId, string $errorMessage): ?JsonResponse
+    /** Pre-debit account check. Returns an error response, or the Verification when the account is valid. */
+    protected function verifyOrFail(string $service, string $customerId, string $provider, ?string $variation, string $errorMessage): JsonResponse|Verification
     {
         try {
-            $jwt = $this->vtu->getJwt();
-            $result = $this->vtu->verifyCustomer($jwt, $customerId, $serviceId, $variationId);
+            $result = $this->vendor->verify($service, $provider, $customerId, $variation);
         } catch (\Throwable $e) {
-            Log::error("[{$label}] verification error: " . $e->getMessage());
+            Log::error("[{$service}] verification error: " . $e->getMessage());
 
             return $this->fail($errorMessage, 502);
         }
 
-        if (! $this->verifySucceeded($result)) {
-            return $this->fail($result['message'] ?? 'Account verification failed', 400);
+        if (! $result->ok) {
+            return $this->fail($result->message ?: 'Account verification failed', 400);
         }
 
-        return null;
+        return $result;
     }
 
-    protected function verifySucceeded(array $result): bool
+    /** Which kind of account a provider id refers to (for the stand-alone verify endpoint). */
+    protected function serviceFor(string $provider): ?string
     {
-        return ($result['success'] ?? false) === true || ($result['code'] ?? null) === 'success';
+        $p = strtolower($provider);
+
+        return match (true) {
+            in_array($p, self::VALID_ELECTRICITY_PROVIDERS, true) => 'electricity',
+            in_array($p, self::VALID_TV_PLATFORMS, true)          => 'tv',
+            in_array($p, array_map('strtolower', self::VALID_BETTING_PLATFORMS), true) => 'betting',
+            default => null,
+        };
     }
 
     protected function firstError($validator): ?JsonResponse

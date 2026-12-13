@@ -7,6 +7,7 @@ use App\Http\Controllers\ProductController;
 use App\Http\Controllers\PurchaseController;
 use App\Http\Controllers\PaystackController;
 use App\Http\Controllers\PaystackWebhookController;
+use App\Http\Controllers\VtuWebhookController;
 use App\Http\Controllers\ServicesController;
 use App\Http\Controllers\TaskController;
 use App\Http\Controllers\TransactionController;
@@ -89,3 +90,6 @@ Route::middleware('auth:sanctum')->group(function () {
 // Paystack calls this itself, so it has no user token. The HMAC signature is
 // the authentication.
 Route::post('webhooks/paystack', [PaystackWebhookController::class, 'handle']);
+
+// vtu.ng calls this when a purchase changes state. Authenticated by its HMAC signature.
+Route::post('webhooks/vtu', [VtuWebhookController::class, 'handle']);

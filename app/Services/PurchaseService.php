@@ -223,6 +223,7 @@ class PurchaseService
                 default: // PENDING: unknown. Keep the money held, keep asking.
                     $locked->update([
                         'status'          => $locked->status === Purchase::STATUS_NEEDS_REVIEW ? Purchase::STATUS_NEEDS_REVIEW : Purchase::STATUS_PENDING,
+                        'vendor_reference' => $outcome->reference ?? $locked->vendor_reference,
                         'vendor_message'  => $outcome->message ? mb_substr($outcome->message, 0, 255) : $locked->vendor_message,
                         'attempts'        => $locked->attempts + ($fromReconcile ? 1 : 0),
                         'last_checked_at' => now(),
@@ -349,6 +350,27 @@ class PurchaseService
         $wait = min(30 * (2 ** min($p->attempts, 6)), 900);
 
         return $p->last_checked_at->lte(now()->subSeconds($wait));
+    }
+
+    /**
+     * Ask the vendor about one order right now and apply the answer. Used when
+     * a webhook says something changed; the webhook only triggers this, the
+     * vendor's own record is what we act on.
+     */
+    public function checkNow(Purchase $p): Purchase
+    {
+        if ($p->isFinal()) {
+            return $p;
+        }
+
+        try {
+            $outcome = $this->gateway->requery($p);
+        } catch (\Throwable $e) {
+            Log::warning("[purchase {$p->id}] check-now requery threw: " . $e->getMessage());
+            $outcome = VendorOutcome::pending();
+        }
+
+        return $this->settle($p, $outcome, fromReconcile: true);
     }
 
     /**

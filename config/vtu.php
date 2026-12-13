@@ -17,6 +17,10 @@ return [
         'tv'          => ['min' => (int) env('VTU_TV_MIN_KOBO', 50_000),       'max' => (int) env('VTU_TV_MAX_KOBO', 10_000_000)], // renewals only
     ],
 
+    // v1 only: if the vendor has no record of an order, we may resubmit it (safe: same
+    // idempotency key) for this long after it was first sent. After that a human decides.
+    'resubmit_window_minutes' => (int) env('VTU_RESUBMIT_WINDOW_MINUTES', 30),
+
     // How long an order can stay unresolved before it is escalated to a human.
     'review_after_minutes' => (int) env('VTU_REVIEW_AFTER_MINUTES', 120),
 ];

@@ -9,11 +9,12 @@ use Illuminate\Database\Eloquent\Model;
 class Product extends Model
 {
     protected $fillable = [
-        'service', 'provider', 'vendor_code', 'name', 'category', 'validity',
-        'price_kobo', 'list_price_kobo', 'active',
+        'source', 'service', 'provider', 'vendor_code', 'name', 'category', 'validity',
+        'price_kobo', 'cost_kobo', 'list_price_kobo', 'active',
     ];
 
-    protected $hidden = ['price_kobo', 'list_price_kobo'];
+    // cost_kobo is our margin data, not for customers.
+    protected $hidden = ['price_kobo', 'list_price_kobo', 'cost_kobo', 'source'];
 
     protected $appends = ['price', 'list_price'];
 
@@ -21,6 +22,7 @@ class Product extends Model
     {
         return [
             'price_kobo'      => 'integer',
+            'cost_kobo'       => 'integer',
             'list_price_kobo' => 'integer',
             'active'          => 'boolean',
         ];

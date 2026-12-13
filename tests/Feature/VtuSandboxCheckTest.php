@@ -1,0 +1,71 @@
+<?php
+
+use Illuminate\Support\Facades\Http;
+
+beforeEach(function () {
+    config(['services.vtu' => ['driver' => 'v1', 'api_key' => 'vtu_sk_test_x', 'base_url' => 'https://sandbox.vtu.ng/v1', 'webhook_secret' => 'x']]);
+});
+
+function sbxTx(string $state, string $ref): array
+{
+    return ['message' => 'ok', 'transaction' => ['reference' => $ref, 'status' => ['value' => $state, 'is_final' => $state !== 'processing'], 'metadata' => []]];
+}
+
+/** A sandbox that behaves as documented: the last 4 digits of the phone pick the final outcome. */
+function documentedSandbox(): void
+{
+    Http::fake([
+        'sandbox.vtu.ng/v1/bills/catalog' => Http::response(['data' => [['type' => 'airtime'], ['type' => 'data']]]),
+        'sandbox.vtu.ng/v1/bills/data-plans*' => Http::response(['data' => [['variation_code' => 'sbx_mtn-1gb', 'name' => 'MTN 1GB', 'amount' => 350]]]),
+        'sandbox.vtu.ng/v1/bills/airtime' => function ($request) {
+            $ref = 'SBX' . substr($request['phone'], -4);
+
+            return Http::response(sbxTx('processing', $ref), 201);
+        },
+        'sandbox.vtu.ng/v1/transactions/*' => function ($request) {
+            $ref = basename(parse_url($request->url(), PHP_URL_PATH));
+            $state = str_ends_with($ref, '0000') ? 'refunded' : (str_ends_with($ref, '9999') ? 'processing' : 'completed');
+
+            return Http::response(sbxTx($state, $ref));
+        },
+    ]);
+}
+
+it('refuses to run against the live API', function () {
+    config(['services.vtu.base_url' => 'https://api.vtu.ng/v1']);
+    Http::fake();
+
+    $this->artisan('vtu:sandbox-check')->expectsOutputToContain('Refusing to run')->assertFailed();
+
+    Http::assertNothingSent();
+});
+
+it('passes against a sandbox that behaves as documented', function () {
+    documentedSandbox();
+
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0])
+        ->expectsOutputToContain('All checks passed')
+        ->assertSuccessful();
+});
+
+it('stays within the sandbox rate limit of 10 requests a minute', function () {
+    documentedSandbox();
+
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0]);
+
+    Http::assertSentCount(9);
+});
+
+it('fails loudly when the sandbox does not behave as the adapter expects', function () {
+    Http::fake([
+        'sandbox.vtu.ng/v1/bills/catalog' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/data-plans*' => Http::response(['data' => []]),
+        // Wrong: this "sandbox" completes the 0000 case instead of refunding it.
+        'sandbox.vtu.ng/v1/bills/airtime' => fn ($r) => Http::response(sbxTx('processing', 'SBX' . substr($r['phone'], -4)), 201),
+        'sandbox.vtu.ng/v1/transactions/*' => Http::response(sbxTx('completed', 'X')),
+    ]);
+
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0])
+        ->expectsOutputToContain('Do not go live')
+        ->assertFailed();
+});

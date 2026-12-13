@@ -36,8 +36,9 @@ final class VendorOutcome
         return new self(self::FAILED, $message, null, null, $data);
     }
 
-    public static function pending(?string $message = null): self
+    /** @param string|null $reference the vendor's id for the order, when it gave us one */
+    public static function pending(?string $message = null, ?string $reference = null): self
     {
-        return new self(self::PENDING, $message);
+        return new self(self::PENDING, $message, $reference);
     }
 }

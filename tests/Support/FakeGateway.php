@@ -5,6 +5,7 @@ namespace Tests\Support;
 use App\Contracts\VendorGateway;
 use App\Models\Purchase;
 use App\Support\VendorOutcome;
+use App\Support\Verification;
 
 /** A vendor whose answers the test scripts. Records every call it receives. */
 class FakeGateway implements VendorGateway
@@ -23,6 +24,11 @@ class FakeGateway implements VendorGateway
         $this->purchaseCalls[] = $purchase->request_id;
 
         return $this->purchaseOutcome;
+    }
+
+    public function verify(string $service, string $provider, string $customerId, ?string $variation = null): Verification
+    {
+        return new Verification(true, 'TEST CUSTOMER');
     }
 
     public function requery(Purchase $purchase): VendorOutcome
