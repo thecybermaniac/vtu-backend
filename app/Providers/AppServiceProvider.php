@@ -3,6 +3,7 @@
 namespace App\Providers;
 
 use App\Contracts\VendorGateway;
+use App\Services\VtuNgV1Gateway;
 use App\Services\VtuNgV2Gateway;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\ServiceProvider;
@@ -14,8 +15,12 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        // The vendor behind purchases. Swap this binding to change vendor or API version.
-        $this->app->bind(VendorGateway::class, VtuNgV2Gateway::class);
+        // The vendor behind purchases, chosen by VTU_DRIVER ("v1" = api.vtu.ng, "v2" = legacy
+        // wp-json API). Add another class here to change vendor.
+        $this->app->bind(VendorGateway::class, fn ($app) => match (config('services.vtu.driver')) {
+            'v2'    => $app->make(VtuNgV2Gateway::class),
+            default => $app->make(VtuNgV1Gateway::class),
+        });
     }
 
     /**

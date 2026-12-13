@@ -44,6 +44,16 @@ return [
         'callback_url' => env('PAYSTACK_CALLBACK_URL', 'vtuapp://paystack/callback'),
     ],
     'vtu' => [
+        // Which vtu.ng API the purchase engine talks to: "v1" (api.vtu.ng, API key)
+        // or "v2" (the older wp-json JWT API, kept for a quick rollback).
+        'driver'         => env('VTU_DRIVER', 'v1'),
+
+        // v1: API key. Use the SANDBOX host + a vtu_sk_test_ key until you have tested.
+        'api_key'        => env('VTU_API_KEY'),
+        'base_url'       => env('VTU_BASE_URL', 'https://api.vtu.ng/v1'),
+        'webhook_secret' => env('VTU_WEBHOOK_SECRET'),
+
+        // v2 (legacy)
         'username' => env('VTU_USERNAME'),
         'password' => env('VTU_PASSWORD'),
     ],

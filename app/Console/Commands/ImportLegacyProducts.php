@@ -46,8 +46,9 @@ class ImportLegacyProducts extends Command
                 }
 
                 if (! $dry) {
+                    // Legacy ids belong to the vtu.ng v2 API only.
                     Product::updateOrCreate(
-                        ['service' => $service, 'provider' => $mapped['provider'], 'vendor_code' => $mapped['vendor_code']],
+                        ['source' => 'v2', 'service' => $service, 'provider' => $mapped['provider'], 'vendor_code' => $mapped['vendor_code']],
                         $mapped,
                     );
                 }

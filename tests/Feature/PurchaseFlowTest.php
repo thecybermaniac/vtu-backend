@@ -13,6 +13,7 @@ use Illuminate\Support\Facades\Http;
 use Laravel\Sanctum\Sanctum;
 
 beforeEach(function () {
+    config(['services.vtu.driver' => 'v2']); // these tests fake the v2 API; v1 has its own file
     Cache::flush();
     $this->mock(NotificationService::class)->shouldReceive('send')->andReturnNull();
 
