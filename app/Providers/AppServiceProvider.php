@@ -2,6 +2,8 @@
 
 namespace App\Providers;
 
+use App\Contracts\VendorGateway;
+use App\Services\VtuNgV2Gateway;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\ServiceProvider;
 
@@ -12,7 +14,8 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        // The vendor behind purchases. Swap this binding to change vendor or API version.
+        $this->app->bind(VendorGateway::class, VtuNgV2Gateway::class);
     }
 
     /**
