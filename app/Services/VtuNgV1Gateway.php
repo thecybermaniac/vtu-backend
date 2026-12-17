@@ -54,6 +54,14 @@ class VtuNgV1Gateway implements VendorGateway
         'customer_name', 'electricity_units', 'provider', 'smartcard_number', 'account_id',
     ];
 
+    /**
+     * What the most recent vendor call looked like, for diagnostics only (the
+     * sandbox check prints it). Never contains keys, tokens or request bodies.
+     *
+     * @var array{path?:string, http?:int, error_code?:?string, error_message?:?string, status?:?string, exception?:?string}
+     */
+    public array $lastExchange = [];
+
     public function __construct(private VtuNgV1Client $client) {}
 
     /** The idempotency key we send: stable per purchase, and a valid UUID. */
@@ -89,6 +97,8 @@ class VtuNgV1Gateway implements VendorGateway
 
             return VendorOutcome::pending('We are confirming your order with the service provider.');
         }
+
+        $this->remember('/transactions', $res['status'], $res['body']);
 
         // No record of this idempotency key: our original request never arrived.
         // Resubmitting with the same key is safe, and only worth doing while the
@@ -205,6 +215,21 @@ class VtuNgV1Gateway implements VendorGateway
         throw new \InvalidArgumentException("Unsupported service {$p->service}");
     }
 
+    private function remember(string $path, ?int $http, ?array $body, ?string $exception = null): void
+    {
+        $tx = is_array($body['transaction'] ?? null) ? $body['transaction'] : [];
+        $status = $tx['status'] ?? null;
+
+        $this->lastExchange = [
+            'path'          => $path,
+            'http'          => $http,
+            'error_code'    => is_array($body['error'] ?? null) ? ($body['error']['code'] ?? null) : null,
+            'error_message' => is_array($body['error'] ?? null) ? $this->clip($body['error']['message'] ?? null) : null,
+            'status'        => is_array($status) ? ($status['value'] ?? null) : (is_string($status) ? $status : null),
+            'exception'     => $exception ? $this->clip($exception) : null,
+        ];
+    }
+
     private function network(string $provider): string
     {
         return self::NETWORKS[strtolower($provider)] ?? throw new \InvalidArgumentException("Unknown network {$provider}");
@@ -214,11 +239,15 @@ class VtuNgV1Gateway implements VendorGateway
     {
         try {
             $res = $this->client->request($method, $path, $query, $payload, $key);
+            $this->remember($path, $res['status'], $res['body']);
         } catch (VendorNotSentException $e) {
+            $this->remember($path, null, null, $e->getMessage());
             Log::critical('[vtu-v1] ' . $e->getMessage());
 
             return VendorOutcome::failed('This service is temporarily unavailable. Please try again later.');
         } catch (ConnectionException $e) {
+            $this->remember($path, null, null, $e->getMessage());
+
             if ($this->neverReachedVendor($e)) {
                 return VendorOutcome::failed('The service provider is unreachable. Please try again.');
             }
