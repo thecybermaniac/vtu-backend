@@ -5,15 +5,22 @@ namespace App\Console\Commands;
 use App\Models\Purchase;
 use App\Services\VtuNgV1Client;
 use App\Services\VtuNgV1Gateway;
+use App\Support\CallPacer;
 use App\Support\VendorOutcome;
 use Illuminate\Console\Command;
 use Illuminate\Support\Str;
 
 class VtuSandboxCheck extends Command
 {
-    protected $signature = 'vtu:sandbox-check {--wait=5 : Seconds to wait for the sandbox to finish its simulated orders}';
+    protected $signature = 'vtu:sandbox-check
+        {--wait=5 : Seconds to wait after buying before the first status check}
+        {--interval=12 : Seconds between status checks}
+        {--timeout=120 : How long to keep checking for an order to reach its final state}';
 
     protected $description = 'Exercise the vtu.ng v1 integration against the SANDBOX and report whether it behaves as the adapter expects';
+
+    private CallPacer $pacer;
+    private float $started;
 
     public function handle(VtuNgV1Client $client, VtuNgV1Gateway $gateway): int
     {
@@ -25,14 +32,19 @@ class VtuSandboxCheck extends Command
             return self::FAILURE;
         }
 
-        $this->info('Sandbox keys allow 10 requests/minute; this check uses about 9 and paces itself.');
+        // Sandbox keys allow 10 requests a minute; stay one under it.
+        $this->pacer = app(CallPacer::class);
+        $this->started = microtime(true);
+        $this->info('Sandbox keys allow 10 requests/minute; calls are paced to stay under that, so this can take a couple of minutes.');
         $ok = true;
 
         // 1–2. Read endpoints.
+        $this->pacer->beforeCall();
         $catalog = $client->request('GET', '/bills/catalog');
         $this->line(sprintf('catalog ............ HTTP %d, %d bill types', $catalog['status'], is_array($catalog['body']['data'] ?? null) ? count($catalog['body']['data']) : 0));
         $ok = $ok && $catalog['status'] === 200;
 
+        $this->pacer->beforeCall();
         $plans = $client->request('GET', '/bills/data-plans', ['network' => 'mtn']);
         $first = $plans['body']['data'][0] ?? ($plans['body']['data']['plans'][0] ?? null);
         $this->line(sprintf('data-plans (mtn) ... HTTP %d, first plan: %s', $plans['status'], $first ? json_encode($first) : 'n/a'));
@@ -41,20 +53,22 @@ class VtuSandboxCheck extends Command
         // 3–5. Purchases. The LAST 4 DIGITS of the phone choose the outcome, and airtime numbers are
         // checked against the network's prefixes, so these use a real MTN prefix (0803).
         $cases = [
-            ['completed', '08031234567', VendorOutcome::SUCCESS],
-            ['refunded',  '08031230000', VendorOutcome::FAILED],
-            ['stuck',     '08031239999', VendorOutcome::PENDING],
+            'completed' => ['08031234567', VendorOutcome::SUCCESS],
+            'refunded'  => ['08031230000', VendorOutcome::FAILED],
+            'stuck'     => ['08031239999', VendorOutcome::PENDING],
         ];
 
         $orders = [];
-        foreach ($cases as [$label, $phone, $expected]) {
+        foreach ($cases as $label => [$phone, $expected]) {
             $p = new Purchase([
                 'service' => 'airtime', 'provider' => 'mtn', 'customer_ref' => $phone, 'amount_kobo' => 10_000,
                 'request_id' => 'ez_sandbox_' . Str::lower(Str::random(12)), 'submitted_at' => now(),
             ]);
+
+            $this->pacer->beforeCall();
             $outcome = $gateway->purchase($p);
             $p->vendor_reference = $outcome->reference;
-            $orders[$label] = [$p, $outcome, $expected];
+            $orders[$label] = ['p' => $p, 'first' => $outcome, 'expected' => $expected, 'final' => null, 'trail' => []];
 
             $good = $outcome->status === VendorOutcome::PENDING && $outcome->reference !== null;
             $this->line(sprintf('buy airtime %-9s → %-7s ref=%s %s', $label, $outcome->status, $outcome->reference ?? '-', $good ? '✓ (processing, as documented)' : '✗ expected processing + a reference'));
@@ -69,30 +83,19 @@ class VtuSandboxCheck extends Command
             $ok = $ok && $good;
         }
 
-        // 6–8. Final states (only for orders the vendor actually accepted).
-        $this->line('waiting ' . max(0, (int) $this->option('wait')) . 's for the sandbox to finish…');
-        sleep(max(0, (int) $this->option('wait')));
-
-        foreach ($orders as $label => [$p, $first, $expected]) {
-            if ($first->reference === null) {
-                $this->line(sprintf('requery %-9s → skipped: the purchase was not accepted, so there is nothing to look up', $label));
-                continue;
-            }
-
-            $final = $gateway->requery($p);
-            $good = $final->status === $expected;
-            $this->line(sprintf('requery %-9s → %-7s %s', $label, $final->status, $good ? '✓' : "✗ expected {$expected}"));
-            $ok = $ok && $good;
-        }
+        // 6–8. Follow each accepted order to its final state, politely.
+        $this->pacer->pause((float) max(0, (int) $this->option('wait')));
+        $ok = $this->followOrders($orders, $gateway) && $ok;
 
         // 9. Idempotency: the same order again must return the SAME transaction.
-        [$p, $first] = $orders['completed'];
-        if ($first->reference === null) {
+        $firstOutcome = $orders['completed']['first'];
+        if ($firstOutcome->reference === null) {
             $this->line('idempotent replay ... skipped: the first purchase was not accepted');
             $ok = false;
         } else {
-            $replay = $gateway->purchase($p);
-            $same = $replay->reference !== null && $replay->reference === $first->reference;
+            $this->pacer->beforeCall();
+            $replay = $gateway->purchase($orders['completed']['p']);
+            $same = $replay->reference !== null && $replay->reference === $firstOutcome->reference;
             $this->line(sprintf('idempotent replay ... %s', $same ? '✓ same transaction returned' : '✗ a different transaction was created'));
             $ok = $ok && $same;
         }
@@ -103,6 +106,76 @@ class VtuSandboxCheck extends Command
             : $this->error('Some checks failed. Do not go live. Send me this output.');
 
         return $ok ? self::SUCCESS : self::FAILURE;
+    }
+
+    /**
+     * Poll the orders that should finish (completed / refunded) until they do or
+     * the timeout passes, then check the "stuck" one once to confirm it stays pending.
+     *
+     * @param array<string,array<string,mixed>> $orders
+     */
+    private function followOrders(array &$orders, VtuNgV1Gateway $gateway): bool
+    {
+        $ok = true;
+        $timeout = max(0, (int) $this->option('timeout'));
+        $interval = max(0, (int) $this->option('interval'));
+        $deadline = microtime(true) + $timeout;
+
+        $waiting = array_keys(array_filter($orders, fn ($o) => $o['first']->reference !== null && $o['expected'] !== VendorOutcome::PENDING));
+
+        do {
+            foreach ($waiting as $i => $label) {
+                $o = &$orders[$label];
+
+                $this->pacer->beforeCall();
+                $outcome = $gateway->requery($o['p']);
+                $seen = $gateway->lastExchange['status'] ?? ($gateway->lastExchange['error_code'] ?? 'HTTP ' . ($gateway->lastExchange['http'] ?? '?'));
+                $o['trail'][] = sprintf('+%ds %s', round(microtime(true) - $this->started), $seen);
+
+                if ($outcome->status !== VendorOutcome::PENDING) {
+                    $o['final'] = $outcome;
+                    unset($waiting[$i]);
+                }
+                unset($o);
+            }
+
+            if ($waiting === [] || microtime(true) >= $deadline) {
+                break;
+            }
+
+            $this->pacer->pause((float) $interval);
+        } while (true);
+
+        foreach ($orders as $label => $o) {
+            if ($o['first']->reference === null) {
+                $this->line(sprintf('requery %-9s → skipped: the purchase was not accepted, so there is nothing to look up', $label));
+                $ok = false;
+                continue;
+            }
+
+            if ($o['expected'] === VendorOutcome::PENDING) {
+                $this->pacer->beforeCall();
+                $o['final'] = $gateway->requery($o['p']);
+                $o['trail'][] = sprintf('+%ds %s', round(microtime(true) - $this->started), $gateway->lastExchange['status'] ?? 'HTTP ' . ($gateway->lastExchange['http'] ?? '?'));
+            }
+
+            $final = $o['final'];
+            $status = $final?->status ?? VendorOutcome::PENDING;
+            $good = $status === $o['expected'];
+            $this->line(sprintf('requery %-9s → %-7s %s', $label, $status, $good ? '✓' : "✗ expected {$o['expected']}"));
+            $this->line('    timeline: ' . implode(' → ', $o['trail']));
+
+            if (! $good) {
+                $this->line('    last reply: ' . $this->describe($gateway->lastExchange));
+                if ($o['expected'] !== VendorOutcome::PENDING) {
+                    $this->line("    → Still not final after {$timeout}s. If the timeline shows the vendor status changing (e.g. processing → completed) the adapter is fine and the sandbox is just slow: re-run with --timeout=300. If it shows an unexpected status word, send me this output.");
+                }
+            }
+
+            $ok = $ok && $good;
+        }
+
+        return $ok;
     }
 
     /** @param array<string,mixed> $x */

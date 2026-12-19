@@ -1,8 +1,13 @@
 <?php
 
+use App\Support\CallPacer;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Http;
 
 beforeEach(function () {
+    // The real pacer would sleep; tests use one that never does.
+    app()->instance(CallPacer::class, new CallPacer(10_000, fn () => microtime(true), fn () => null));
+
     config(['services.vtu' => ['driver' => 'v1', 'api_key' => 'vtu_sk_test_x', 'base_url' => 'https://sandbox.vtu.ng/v1', 'webhook_secret' => 'x']]);
 });
 
@@ -43,7 +48,7 @@ it('refuses to run against the live API', function () {
 it('passes against a sandbox that behaves as documented', function () {
     documentedSandbox();
 
-    $this->artisan('vtu:sandbox-check', ['--wait' => 0])
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0, '--timeout' => 0])
         ->expectsOutputToContain('All checks passed')
         ->assertSuccessful();
 });
@@ -51,7 +56,7 @@ it('passes against a sandbox that behaves as documented', function () {
 it('stays within the sandbox rate limit of 10 requests a minute', function () {
     documentedSandbox();
 
-    $this->artisan('vtu:sandbox-check', ['--wait' => 0]);
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0, '--timeout' => 0]);
 
     Http::assertSentCount(9);
 });
@@ -65,7 +70,7 @@ it('fails loudly when the sandbox does not behave as the adapter expects', funct
         'sandbox.vtu.ng/v1/transactions/*' => Http::response(sbxTx('completed', 'X')),
     ]);
 
-    $this->artisan('vtu:sandbox-check', ['--wait' => 0])
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0, '--timeout' => 0])
         ->expectsOutputToContain('Do not go live')
         ->assertFailed();
 });
@@ -73,7 +78,7 @@ it('fails loudly when the sandbox does not behave as the adapter expects', funct
 it('uses a real MTN number prefix for every test purchase, since the API validates prefixes per network', function () {
     documentedSandbox();
 
-    $this->artisan('vtu:sandbox-check', ['--wait' => 0]);
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0, '--timeout' => 0]);
 
     $phones = [];
     Http::assertSent(function ($r) use (&$phones) {
@@ -98,7 +103,7 @@ it('shows the vendor\'s real error and a hint when purchases are rejected, inste
         'sandbox.vtu.ng/v1/bills/airtime' => Http::response(['error' => ['code' => 'validation_failed', 'message' => 'The phone number does not match the selected network.']], 422),
     ]);
 
-    $this->artisan('vtu:sandbox-check', ['--wait' => 0])
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0, '--timeout' => 0])
         ->expectsOutputToContain('HTTP 422 · validation_failed · "The phone number does not match the selected network."')
         ->expectsOutputToContain('phone prefix')
         ->expectsOutputToContain('nothing to look up')
@@ -116,7 +121,7 @@ it('explains a missing scope', function () {
         'sandbox.vtu.ng/v1/bills/airtime' => Http::response(['error' => ['code' => 'invalid_scope', 'message' => 'Key lacks bills:write']], 403),
     ]);
 
-    $this->artisan('vtu:sandbox-check', ['--wait' => 0])
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0, '--timeout' => 0])
         ->expectsOutputToContain('bills:read, bills:write and transactions:read')
         ->assertFailed();
 });
@@ -128,7 +133,80 @@ it('reports a network problem instead of a status', function () {
         'sandbox.vtu.ng/v1/bills/airtime' => fn () => throw new \Illuminate\Http\Client\ConnectionException('cURL error 28: Operation timed out'),
     ]);
 
-    $this->artisan('vtu:sandbox-check', ['--wait' => 0])
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0, '--timeout' => 0])
         ->expectsOutputToContain('no answer: cURL error 28')
+        ->assertFailed();
+});
+
+
+it('keeps checking until the sandbox finishes and shows the timeline', function () {
+    $polls = [];
+    Http::fake([
+        'sandbox.vtu.ng/v1/bills/catalog' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/data-plans*' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/airtime' => fn ($r) => Http::response(sbxTx('processing', 'SBX' . substr($r['phone'], -4)), 201),
+        // The sandbox takes three looks before it finishes the two orders it will finish.
+        'sandbox.vtu.ng/v1/transactions/*' => function ($request) use (&$polls) {
+            $ref = basename(parse_url($request->url(), PHP_URL_PATH));
+            $polls[$ref] = ($polls[$ref] ?? 0) + 1;
+            $slow = ! str_ends_with($ref, '9999') && $polls[$ref] < 3;
+            $state = $slow ? 'processing' : (str_ends_with($ref, '0000') ? 'refunded' : (str_ends_with($ref, '9999') ? 'processing' : 'completed'));
+
+            return Http::response(sbxTx($state, $ref));
+        },
+    ]);
+
+    $exit = Artisan::call('vtu:sandbox-check', ['--wait' => 0, '--interval' => 0, '--timeout' => 60]);
+    $out = Artisan::output();
+
+    expect($exit)->toBe(0)
+        ->and($out)->toContain('timeline: +0s processing → +0s processing → +0s completed')
+        ->and($out)->toContain('timeline: +0s processing → +0s processing → +0s refunded')
+        ->and($out)->toContain('All checks passed');
+
+    expect($polls['SBX4567'])->toBe(3)->and($polls['SBX0000'])->toBe(3)->and($polls['SBX9999'])->toBe(1);
+});
+
+it('says so when the sandbox never finishes an order within the timeout', function () {
+    Http::fake([
+        'sandbox.vtu.ng/v1/bills/catalog' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/data-plans*' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/airtime' => fn ($r) => Http::response(sbxTx('processing', 'SBX' . substr($r['phone'], -4)), 201),
+        'sandbox.vtu.ng/v1/transactions/*' => fn ($r) => Http::response(sbxTx('processing', basename(parse_url($r->url(), PHP_URL_PATH)))),
+    ]);
+
+    $exit = Artisan::call('vtu:sandbox-check', ['--wait' => 0, '--interval' => 0, '--timeout' => 0]);
+    $out = Artisan::output();
+
+    expect($exit)->toBe(1)
+        ->and($out)->toContain('✗ expected success')
+        ->and($out)->toContain('Still not final after 0s')
+        ->and($out)->toContain('--timeout=300')
+        ->and($out)->toContain('Do not go live');
+});
+
+it('shows an unexpected status word from the vendor so the adapter can be corrected', function () {
+    Http::fake([
+        'sandbox.vtu.ng/v1/bills/catalog' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/data-plans*' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/airtime' => fn ($r) => Http::response(sbxTx('processing', 'SBX' . substr($r['phone'], -4)), 201),
+        'sandbox.vtu.ng/v1/transactions/*' => fn ($r) => Http::response(sbxTx('success_pending_ledger', basename(parse_url($r->url(), PHP_URL_PATH)))),
+    ]);
+
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0, '--interval' => 0, '--timeout' => 0])
+        ->expectsOutputToContain('success_pending_ledger')
+        ->assertFailed();
+});
+
+it('shows rate-limit pushback on a status check rather than hiding it', function () {
+    Http::fake([
+        'sandbox.vtu.ng/v1/bills/catalog' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/data-plans*' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/airtime' => fn ($r) => Http::response(sbxTx('processing', 'SBX' . substr($r['phone'], -4)), 201),
+        'sandbox.vtu.ng/v1/transactions/*' => Http::response(['error' => ['code' => 'polling_too_frequent', 'message' => 'Slow down']], 429),
+    ]);
+
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0, '--interval' => 0, '--timeout' => 0])
+        ->expectsOutputToContain('polling_too_frequent')
         ->assertFailed();
 });
