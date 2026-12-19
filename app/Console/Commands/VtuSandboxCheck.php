@@ -38,11 +38,12 @@ class VtuSandboxCheck extends Command
         $this->line(sprintf('data-plans (mtn) ... HTTP %d, first plan: %s', $plans['status'], $first ? json_encode($first) : 'n/a'));
         $ok = $ok && $plans['status'] === 200;
 
-        // 3–5. Purchases. The last 4 digits of the phone choose the outcome.
+        // 3–5. Purchases. The LAST 4 DIGITS of the phone choose the outcome, and airtime numbers are
+        // checked against the network's prefixes, so these use a real MTN prefix (0803).
         $cases = [
-            ['completed', '08012345678', VendorOutcome::SUCCESS],
-            ['refunded',  '08012340000', VendorOutcome::FAILED],
-            ['stuck',     '08012349999', VendorOutcome::PENDING],
+            ['completed', '08031234567', VendorOutcome::SUCCESS],
+            ['refunded',  '08031230000', VendorOutcome::FAILED],
+            ['stuck',     '08031239999', VendorOutcome::PENDING],
         ];
 
         $orders = [];
@@ -57,15 +58,27 @@ class VtuSandboxCheck extends Command
 
             $good = $outcome->status === VendorOutcome::PENDING && $outcome->reference !== null;
             $this->line(sprintf('buy airtime %-9s → %-7s ref=%s %s', $label, $outcome->status, $outcome->reference ?? '-', $good ? '✓ (processing, as documented)' : '✗ expected processing + a reference'));
+
+            if (! $good) {
+                $this->line('    vendor said: ' . $this->describe($gateway->lastExchange));
+                foreach ($this->hints($gateway->lastExchange) as $hint) {
+                    $this->line("    → {$hint}");
+                }
+            }
+
             $ok = $ok && $good;
         }
 
-        // 6–8. Final states.
-        $wait = max(0, (int) $this->option('wait'));
-        $this->line("waiting {$wait}s for the sandbox to finish…");
-        sleep($wait);
+        // 6–8. Final states (only for orders the vendor actually accepted).
+        $this->line('waiting ' . max(0, (int) $this->option('wait')) . 's for the sandbox to finish…');
+        sleep(max(0, (int) $this->option('wait')));
 
-        foreach ($orders as $label => [$p, , $expected]) {
+        foreach ($orders as $label => [$p, $first, $expected]) {
+            if ($first->reference === null) {
+                $this->line(sprintf('requery %-9s → skipped: the purchase was not accepted, so there is nothing to look up', $label));
+                continue;
+            }
+
             $final = $gateway->requery($p);
             $good = $final->status === $expected;
             $this->line(sprintf('requery %-9s → %-7s %s', $label, $final->status, $good ? '✓' : "✗ expected {$expected}"));
@@ -74,10 +87,15 @@ class VtuSandboxCheck extends Command
 
         // 9. Idempotency: the same order again must return the SAME transaction.
         [$p, $first] = $orders['completed'];
-        $replay = $gateway->purchase($p);
-        $same = $replay->reference !== null && $replay->reference === $first->reference;
-        $this->line(sprintf('idempotent replay ... %s', $same ? '✓ same transaction returned' : '✗ a different transaction was created'));
-        $ok = $ok && $same;
+        if ($first->reference === null) {
+            $this->line('idempotent replay ... skipped: the first purchase was not accepted');
+            $ok = false;
+        } else {
+            $replay = $gateway->purchase($p);
+            $same = $replay->reference !== null && $replay->reference === $first->reference;
+            $this->line(sprintf('idempotent replay ... %s', $same ? '✓ same transaction returned' : '✗ a different transaction was created'));
+            $ok = $ok && $same;
+        }
 
         $this->newLine();
         $ok
@@ -85,5 +103,41 @@ class VtuSandboxCheck extends Command
             : $this->error('Some checks failed. Do not go live. Send me this output.');
 
         return $ok ? self::SUCCESS : self::FAILURE;
+    }
+
+    /** @param array<string,mixed> $x */
+    private function describe(array $x): string
+    {
+        if (! empty($x['exception'])) {
+            return 'no answer: ' . $x['exception'];
+        }
+
+        $parts = ['HTTP ' . ($x['http'] ?? '?')];
+        if (! empty($x['error_code'])) {
+            $parts[] = $x['error_code'];
+        }
+        if (! empty($x['error_message'])) {
+            $parts[] = '"' . $x['error_message'] . '"';
+        }
+        if (! empty($x['status'])) {
+            $parts[] = 'status=' . $x['status'];
+        }
+
+        return implode(' · ', $parts);
+    }
+
+    /** @param array<string,mixed> $x @return array<int,string> */
+    private function hints(array $x): array
+    {
+        return match ($x['error_code'] ?? null) {
+            'validation_failed'     => ['The vendor rejected the request body. Read its message above (a phone prefix that does not match the network is the usual cause).'],
+            'invalid_scope'         => ['This key is missing a scope. It needs bills:read, bills:write and transactions:read.'],
+            'authentication_failed' => ['The key was not accepted. Check VTU_API_KEY is the full vtu_sk_test_ secret key.'],
+            'environment_mismatch'  => ['A live key is being used on the sandbox host (or the reverse).'],
+            'insufficient_funds'    => ['The (sandbox) wallet balance is too low for this purchase.'],
+            'idempotency_key_required' => ['The vendor says no Idempotency-Key arrived. That would be a bug in the adapter: send me this output.'],
+            'rate_limit_exceeded', 'polling_too_frequent' => ['Sandbox keys allow 10 requests per minute. Wait a minute and run the check again.'],
+            default => [],
+        };
     }
 }

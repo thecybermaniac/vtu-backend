@@ -69,3 +69,66 @@ it('fails loudly when the sandbox does not behave as the adapter expects', funct
         ->expectsOutputToContain('Do not go live')
         ->assertFailed();
 });
+
+it('uses a real MTN number prefix for every test purchase, since the API validates prefixes per network', function () {
+    documentedSandbox();
+
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0]);
+
+    $phones = [];
+    Http::assertSent(function ($r) use (&$phones) {
+        if (str_ends_with($r->url(), '/bills/airtime')) {
+            $phones[] = $r['phone'];
+        }
+
+        return true;
+    });
+
+    $unique = array_values(array_unique($phones)); // the replay step re-posts the first number
+
+    expect($unique)->toHaveCount(3)
+        ->and(collect($unique)->every(fn ($p) => str_starts_with($p, '0803')))->toBeTrue()
+        ->and(collect($unique)->map(fn ($p) => substr($p, -4))->sort()->values()->all())->toBe(['0000', '4567', '9999']);
+});
+
+it('shows the vendor\'s real error and a hint when purchases are rejected, instead of a bare "failed"', function () {
+    Http::fake([
+        'sandbox.vtu.ng/v1/bills/catalog' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/data-plans*' => Http::response(['data' => [['variation_code' => 'sbx_x', 'name' => 'x', 'amount' => 1]]]),
+        'sandbox.vtu.ng/v1/bills/airtime' => Http::response(['error' => ['code' => 'validation_failed', 'message' => 'The phone number does not match the selected network.']], 422),
+    ]);
+
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0])
+        ->expectsOutputToContain('HTTP 422 · validation_failed · "The phone number does not match the selected network."')
+        ->expectsOutputToContain('phone prefix')
+        ->expectsOutputToContain('nothing to look up')
+        ->expectsOutputToContain('Do not go live')
+        ->assertFailed();
+
+    // Catalog + plans + the 3 rejected purchases. No pointless requeries or resubmits.
+    Http::assertSentCount(5);
+});
+
+it('explains a missing scope', function () {
+    Http::fake([
+        'sandbox.vtu.ng/v1/bills/catalog' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/data-plans*' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/airtime' => Http::response(['error' => ['code' => 'invalid_scope', 'message' => 'Key lacks bills:write']], 403),
+    ]);
+
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0])
+        ->expectsOutputToContain('bills:read, bills:write and transactions:read')
+        ->assertFailed();
+});
+
+it('reports a network problem instead of a status', function () {
+    Http::fake([
+        'sandbox.vtu.ng/v1/bills/catalog' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/data-plans*' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/airtime' => fn () => throw new \Illuminate\Http\Client\ConnectionException('cURL error 28: Operation timed out'),
+    ]);
+
+    $this->artisan('vtu:sandbox-check', ['--wait' => 0])
+        ->expectsOutputToContain('no answer: cURL error 28')
+        ->assertFailed();
+});
