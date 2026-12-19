@@ -3,6 +3,7 @@
 namespace App\Providers;
 
 use App\Contracts\VendorGateway;
+use App\Support\CallPacer;
 use App\Services\VtuNgV1Gateway;
 use App\Services\VtuNgV2Gateway;
 use Illuminate\Database\Eloquent\Model;
@@ -15,6 +16,9 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
+        // Sandbox keys allow 10 requests a minute; the sandbox check paces itself to stay one under.
+        $this->app->bind(CallPacer::class, fn () => CallPacer::real(9));
+
         // The vendor behind purchases, chosen by VTU_DRIVER ("v1" = api.vtu.ng, "v2" = legacy
         // wp-json API). Add another class here to change vendor.
         $this->app->bind(VendorGateway::class, fn ($app) => match (config('services.vtu.driver')) {
