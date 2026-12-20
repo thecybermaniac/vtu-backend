@@ -205,3 +205,25 @@ it('does not let a late success overwrite a refund already given', function () {
     expect($after->status)->toBe(Purchase::STATUS_FAILED)
         ->and($this->user->fresh()->balance_kobo)->toBe(100_000);
 });
+
+
+it('keeps the vendor reference when an order is settled by an outcome that carries none', function () {
+    [$gateway, $service] = vendor(VendorOutcome::pending('processing', 'BILL-REF-1'));
+    [$p] = $service->place($this->user, 'key-ref-keep-1', order());
+    expect($p->fresh()->vendor_reference)->toBe('BILL-REF-1');
+
+    // e.g. a sandbox webhook, or a person resolving it by hand: success with no reference of its own.
+    $service->settle($p->fresh(), VendorOutcome::success('Sandbox: simulated delivery'));
+
+    expect($p->fresh()->status)->toBe(Purchase::STATUS_SUCCESS)
+        ->and($p->fresh()->vendor_reference)->toBe('BILL-REF-1');
+});
+
+it('keeps the vendor reference when a person resolves an order by hand', function () {
+    [$gateway, $service] = vendor(VendorOutcome::pending('processing', 'BILL-REF-2'));
+    [$p] = $service->place($this->user, 'key-ref-keep-2', order());
+
+    $service->resolveManually($p->fresh(), 'success', 'seen in the vtu.ng dashboard');
+
+    expect($p->fresh()->vendor_reference)->toBe('BILL-REF-2');
+});

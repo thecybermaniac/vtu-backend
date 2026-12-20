@@ -14,7 +14,7 @@ class VtuSandboxCheck extends Command
 {
     protected $signature = 'vtu:sandbox-check
         {--wait=5 : Seconds to wait after buying before the first status check}
-        {--interval=12 : Seconds between status checks}
+        {--interval=15 : Seconds between status checks}
         {--timeout=120 : How long to keep checking for an order to reach its final state}';
 
     protected $description = 'Exercise the vtu.ng v1 integration against the SANDBOX and report whether it behaves as the adapter expects';
@@ -35,16 +35,16 @@ class VtuSandboxCheck extends Command
         // Sandbox keys allow 10 requests a minute; stay one under it.
         $this->pacer = app(CallPacer::class);
         $this->started = microtime(true);
-        $this->info('Sandbox keys allow 10 requests/minute; calls are paced to stay under that, so this can take a couple of minutes.');
+        $this->info('Sandbox keys allow 10 requests/minute; calls are paced to stay under that, so the whole check takes 2 to 3 minutes. It is not frozen while it waits; you will see a line per check.');
         $ok = true;
 
         // 1–2. Read endpoints.
-        $this->pacer->beforeCall();
+        $this->pace();
         $catalog = $client->request('GET', '/bills/catalog');
         $this->line(sprintf('catalog ............ HTTP %d, %d bill types', $catalog['status'], is_array($catalog['body']['data'] ?? null) ? count($catalog['body']['data']) : 0));
         $ok = $ok && $catalog['status'] === 200;
 
-        $this->pacer->beforeCall();
+        $this->pace();
         $plans = $client->request('GET', '/bills/data-plans', ['network' => 'mtn']);
         $first = $plans['body']['data'][0] ?? ($plans['body']['data']['plans'][0] ?? null);
         $this->line(sprintf('data-plans (mtn) ... HTTP %d, first plan: %s', $plans['status'], $first ? json_encode($first) : 'n/a'));
@@ -65,7 +65,7 @@ class VtuSandboxCheck extends Command
                 'request_id' => 'ez_sandbox_' . Str::lower(Str::random(12)), 'submitted_at' => now(),
             ]);
 
-            $this->pacer->beforeCall();
+            $this->pace();
             $outcome = $gateway->purchase($p);
             $p->vendor_reference = $outcome->reference;
             $orders[$label] = ['p' => $p, 'first' => $outcome, 'expected' => $expected, 'final' => null, 'trail' => []];
@@ -84,6 +84,13 @@ class VtuSandboxCheck extends Command
         }
 
         // 6–8. Follow each accepted order to its final state, politely.
+        $this->newLine();
+        $this->line(sprintf(
+            'Now following the orders until they finish: first look after %ds, then every %ds, for up to %ds. This is the slow part; each line below is one check.',
+            max(0, (int) $this->option('wait')),
+            max(0, (int) $this->option('interval')),
+            max(0, (int) $this->option('timeout')),
+        ));
         $this->pacer->pause((float) max(0, (int) $this->option('wait')));
         $ok = $this->followOrders($orders, $gateway) && $ok;
 
@@ -93,7 +100,7 @@ class VtuSandboxCheck extends Command
             $this->line('idempotent replay ... skipped: the first purchase was not accepted');
             $ok = false;
         } else {
-            $this->pacer->beforeCall();
+            $this->pace();
             $replay = $gateway->purchase($orders['completed']['p']);
             $same = $replay->reference !== null && $replay->reference === $firstOutcome->reference;
             $this->line(sprintf('idempotent replay ... %s', $same ? '✓ same transaction returned' : '✗ a different transaction was created'));
@@ -106,6 +113,21 @@ class VtuSandboxCheck extends Command
             : $this->error('Some checks failed. Do not go live. Send me this output.');
 
         return $ok ? self::SUCCESS : self::FAILURE;
+    }
+
+    /** Wait if needed to stay under the sandbox rate limit, and say so instead of looking frozen. */
+    private function pace(): void
+    {
+        $waited = $this->pacer->beforeCall();
+
+        if ($waited >= 1) {
+            $this->line(sprintf('    (pausing %ds to stay under the sandbox limit of 10 requests a minute)', round($waited)));
+        }
+    }
+
+    private function elapsed(): int
+    {
+        return (int) round(microtime(true) - $this->started);
     }
 
     /**
@@ -121,16 +143,28 @@ class VtuSandboxCheck extends Command
         $interval = max(0, (int) $this->option('interval'));
         $deadline = microtime(true) + $timeout;
 
+        $notPersisted = false;
         $waiting = array_keys(array_filter($orders, fn ($o) => $o['first']->reference !== null && $o['expected'] !== VendorOutcome::PENDING));
 
         do {
+            $round = [];
+
             foreach ($waiting as $i => $label) {
                 $o = &$orders[$label];
 
-                $this->pacer->beforeCall();
+                $this->pace();
                 $outcome = $gateway->requery($o['p']);
                 $seen = $gateway->lastExchange['status'] ?? ($gateway->lastExchange['error_code'] ?? 'HTTP ' . ($gateway->lastExchange['http'] ?? '?'));
-                $o['trail'][] = sprintf('+%ds %s', round(microtime(true) - $this->started), $seen);
+                $o['trail'][] = sprintf('+%ds %s', $this->elapsed(), $seen);
+                $round[] = "{$label}: {$seen}";
+
+                // vtu.ng does not store sandbox transactions, so a lookup there is always a 404.
+                // Waiting longer cannot help: stop at once instead of polling for minutes.
+                if ($this->isNotPersisted($gateway->lastExchange)) {
+                    $notPersisted = true;
+                    unset($o);
+                    break 2;
+                }
 
                 if ($outcome->status !== VendorOutcome::PENDING) {
                     $o['final'] = $outcome;
@@ -139,12 +173,31 @@ class VtuSandboxCheck extends Command
                 unset($o);
             }
 
+            $this->line(sprintf('  +%ds  %s', $this->elapsed(), implode('   ', $round)) . ($waiting === [] ? '   → all finished' : ''));
+
             if ($waiting === [] || microtime(true) >= $deadline) {
                 break;
             }
 
             $this->pacer->pause((float) $interval);
         } while (true);
+
+        if ($notPersisted) {
+            $this->newLine();
+            $this->info('ℹ The sandbox says it does not store transactions, so status lookups cannot be tested here:');
+            $this->line('    ' . $this->describe($gateway->lastExchange));
+            $this->line('  This is expected, not a failure. In the sandbox the final outcome (completed, refunded or stuck) is only ever delivered by WEBHOOK.');
+            $this->line('  So the lookup path is verified with one tiny real purchase on live keys; the webhook path is verified with: php artisan vtu:sandbox-e2e');
+
+            foreach ($orders as $label => $o) {
+                $this->line(sprintf('requery %-9s → n/a in the sandbox (not persisted)', $label));
+            }
+
+            return $ok;
+        }
+
+        $this->newLine();
+        $this->line('Results:');
 
         foreach ($orders as $label => $o) {
             if ($o['first']->reference === null) {
@@ -154,9 +207,9 @@ class VtuSandboxCheck extends Command
             }
 
             if ($o['expected'] === VendorOutcome::PENDING) {
-                $this->pacer->beforeCall();
+                $this->pace();
                 $o['final'] = $gateway->requery($o['p']);
-                $o['trail'][] = sprintf('+%ds %s', round(microtime(true) - $this->started), $gateway->lastExchange['status'] ?? 'HTTP ' . ($gateway->lastExchange['http'] ?? '?'));
+                $o['trail'][] = sprintf('+%ds %s', $this->elapsed(), $gateway->lastExchange['status'] ?? 'HTTP ' . ($gateway->lastExchange['http'] ?? '?'));
             }
 
             $final = $o['final'];
@@ -176,6 +229,12 @@ class VtuSandboxCheck extends Command
         }
 
         return $ok;
+    }
+
+    /** @param array<string,mixed> $x */
+    private function isNotPersisted(array $x): bool
+    {
+        return ($x['http'] ?? null) === 404 && stripos((string) ($x['error_message'] ?? ''), 'not persisted') !== false;
     }
 
     /** @param array<string,mixed> $x */
