@@ -210,3 +210,94 @@ it('shows rate-limit pushback on a status check rather than hiding it', function
         ->expectsOutputToContain('polling_too_frequent')
         ->assertFailed();
 });
+
+it('narrates its progress while it waits, so it never looks frozen', function () {
+    $polls = [];
+    Http::fake([
+        'sandbox.vtu.ng/v1/bills/catalog' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/data-plans*' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/airtime' => fn ($r) => Http::response(sbxTx('processing', 'SBX' . substr($r['phone'], -4)), 201),
+        'sandbox.vtu.ng/v1/transactions/*' => function ($request) use (&$polls) {
+            $ref = basename(parse_url($request->url(), PHP_URL_PATH));
+            $polls[$ref] = ($polls[$ref] ?? 0) + 1;
+            $state = $polls[$ref] < 3 ? 'processing' : (str_ends_with($ref, '0000') ? 'refunded' : (str_ends_with($ref, '9999') ? 'processing' : 'completed'));
+
+            return Http::response(sbxTx($state, $ref));
+        },
+    ]);
+
+    Artisan::call('vtu:sandbox-check', ['--wait' => 0, '--interval' => 0, '--timeout' => 60]);
+    $out = Artisan::output();
+
+    expect($out)->toContain('It is not frozen')
+        ->and($out)->toContain('Now following the orders until they finish')
+        ->and($out)->toContain('completed: processing   refunded: processing')   // checks 1 and 2
+        ->and($out)->toContain('completed: completed   refunded: refunded   → all finished') // check 3
+        ->and($out)->toContain('Results:');
+
+    // Progress comes BEFORE the results, not after.
+    expect(strpos($out, 'all finished'))->toBeLessThan(strpos($out, 'Results:'));
+});
+
+it('tells the user when it is pausing for the rate limit', function () {
+    // A pacer that thinks only 2 calls a minute are allowed, and does not really sleep.
+    app()->instance(CallPacer::class, new CallPacer(2, fn () => 1000.0, fn () => null));
+    documentedSandbox();
+
+    Artisan::call('vtu:sandbox-check', ['--wait' => 0, '--timeout' => 0]);
+
+    expect(Artisan::output())->toContain('pausing 60s to stay under the sandbox limit of 10 requests a minute');
+});
+
+it('does not mention pausing when calls stay under the limit', function () {
+    documentedSandbox();
+
+    Artisan::call('vtu:sandbox-check', ['--wait' => 0, '--timeout' => 0]);
+
+    expect(Artisan::output())->not->toContain('pausing');
+});
+
+/** The sandbox as it really behaves: purchases accepted, but transactions are never stored. */
+function realSandbox(): void
+{
+    Http::fake([
+        'sandbox.vtu.ng/v1/bills/catalog' => Http::response(['data' => [['type' => 'airtime'], ['type' => 'data']]]),
+        'sandbox.vtu.ng/v1/bills/data-plans*' => Http::response(['data' => [['variation_code' => 'sbx_mtn_100mb', 'name' => 'MTN 100MB (1 Day)', 'amount' => 100, 'fixed_price' => true]]]),
+        'sandbox.vtu.ng/v1/bills/airtime' => fn ($r) => Http::response(sbxTx('processing', 'SBX' . substr($r['phone'], -4)), 201),
+        'sandbox.vtu.ng/v1/transactions/*' => Http::response(['error' => ['code' => 'not_found', 'message' => 'Sandbox transactions are not persisted. Inspect the transaction object returned from your purchase response.']], 404),
+    ]);
+}
+
+it('recognises that the sandbox does not persist transactions, and does not call that a failure', function () {
+    realSandbox();
+
+    $exit = Artisan::call('vtu:sandbox-check', ['--wait' => 0, '--interval' => 0, '--timeout' => 120]);
+    $out = Artisan::output();
+
+    expect($exit)->toBe(0)
+        ->and($out)->toContain('does not store transactions')
+        ->and($out)->toContain('only ever delivered by WEBHOOK')
+        ->and($out)->toContain('vtu:sandbox-e2e')
+        ->and($out)->toContain('n/a in the sandbox')
+        ->and($out)->toContain('All checks passed')
+        ->and($out)->not->toContain('✗');
+});
+
+it('stops at the first "not persisted" answer instead of polling for minutes', function () {
+    realSandbox();
+
+    Artisan::call('vtu:sandbox-check', ['--wait' => 0, '--interval' => 0, '--timeout' => 120]);
+
+    // catalog + plans + 3 purchases + ONE lookup + the idempotent replay
+    Http::assertSentCount(7);
+});
+
+it('still fails when a purchase is not accepted, even though lookups cannot be tested', function () {
+    Http::fake([
+        'sandbox.vtu.ng/v1/bills/catalog' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/data-plans*' => Http::response(['data' => []]),
+        'sandbox.vtu.ng/v1/bills/airtime' => Http::response(['error' => ['code' => 'validation_failed', 'message' => 'bad']], 422),
+    ]);
+
+    expect(Artisan::call('vtu:sandbox-check', ['--wait' => 0, '--timeout' => 0]))->toBe(1);
+});

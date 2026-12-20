@@ -198,7 +198,9 @@ class PurchaseService
                 case VendorOutcome::SUCCESS:
                     $locked->update([
                         'status'           => Purchase::STATUS_SUCCESS,
-                        'vendor_reference' => $outcome->reference,
+                        // Keep the reference we already hold: a success decided without a
+                        // vendor reply (sandbox webhook, manual resolution) carries none.
+                        'vendor_reference' => $outcome->reference ?? $locked->vendor_reference,
                         'vendor_message'   => $outcome->message ? mb_substr($outcome->message, 0, 255) : null,
                         'vendor_data'      => $outcome->data ?: null,
                         'token'            => $outcome->token,
