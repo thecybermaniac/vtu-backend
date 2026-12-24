@@ -7,28 +7,24 @@ use App\Services\FileUploadService;
 use App\Services\NotificationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Twilio\Http\CurlClient;
-use Twilio\Rest\Client as TwilioClient;
+use App\Exceptions\InvalidCredentialsException;
+use App\Models\User;
+use App\Exceptions\LoginThrottledException;
+use App\Exceptions\OtpUnavailableException;
+use App\Services\LoginGuard;
+use App\Services\OtpService;
+use App\Services\SessionService;
+use App\Support\Phone;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Str;
 
 class UserController extends Controller
 {
-    protected TwilioClient $twilio;
-
-    public function __construct()
-    {
-        $this->twilio = new TwilioClient(
-            config('services.twilio.sid'),
-            config('services.twilio.token')
-        );
-
-        $this->twilio->setHttpClient(
-            new CurlClient([
-                CURLOPT_TIMEOUT        => 15,
-                CURLOPT_CONNECTTIMEOUT => 10,
-            ])
-        );
-    }
+    public function __construct(
+        private OtpService $otp,
+        private LoginGuard $guard,
+        private SessionService $sessions,
+    ) {}
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -179,17 +175,48 @@ class UserController extends Controller
         ]);
     }
 
-    // ── Send email OTP ────────────────────────────────────────────────────────
+    // ── Changing the email or phone on an account ─────────────────────────
+    // These are the keys to the account (a PIN reset goes to the phone on file),
+    // so a login token alone is not enough: the PIN is confirmed first, and
+    // counted like a login so it cannot be guessed here either.
+
+    private function confirmPin(Request $request): ?JsonResponse
+    {
+        try {
+            $this->guard->confirm($request->user(), $request->input('password'), (string) $request->ip());
+        } catch (LoginThrottledException $e) {
+            return response()->json(['error' => 'Too many attempts. Try again later.', 'retry_after' => $e->retryAfter], 429)
+                ->header('Retry-After', (string) $e->retryAfter);
+        } catch (InvalidCredentialsException) {
+            return response()->json(['error' => 'Your PIN is incorrect.'], 403);
+        }
+
+        return null;
+    }
+
+    private function otpUnavailable(): JsonResponse
+    {
+        return response()->json(['error' => 'We could not send or check the code right now. Please try again shortly.'], 503);
+    }
+
+    /** Sign out every other device after a change to the account's keys. */
+    private function afterKeyChange(Request $request): void
+    {
+        $this->sessions->revokeAll($request->user(), $request->user()->currentAccessToken()->id);
+    }
 
     public function sendEmailOtp(Request $request)
     {
         $request->validate([
-            'email' => 'required|email|unique:users,email',
+            'email'    => 'required|email|unique:users,email',
+            'password' => 'required|string|max:100',
         ]);
 
-        $user = $request->user();
+        if ($denied = $this->confirmPin($request)) {
+            return $denied;
+        }
 
-        $remaining = $this->cooldownDaysRemaining($user, 'email');
+        $remaining = $this->cooldownDaysRemaining($request->user(), 'email');
         if ($remaining > 0) {
             return response()->json([
                 'error'          => 'You can only change your email once every 30 days.',
@@ -198,48 +225,34 @@ class UserController extends Controller
         }
 
         try {
-            $this->twilio->verify->v2
-                ->services(config('services.twilio.verify_sid'))
-                ->verifications
-                ->create($request->email, 'email');
-        } catch (\Exception $e) {
-            return response()->json([
-                'error'  => 'Failed to send verification code.',
-                'detail' => $e->getMessage(),
-            ], 500);
+            $this->otp->send($request->email, 'email');
+        } catch (OtpUnavailableException) {
+            return $this->otpUnavailable();
         }
 
         return response()->json(['message' => 'Verification code sent to email.']);
     }
 
-    // ── Verify email OTP + save ───────────────────────────────────────────────
-
     public function verifyEmailOtp(Request $request)
     {
         $request->validate([
-            'email' => 'required|email|unique:users,email',
-            'code'  => 'required|string',
+            'email'    => 'required|email|unique:users,email',
+            'code'     => 'required|string|max:10',
+            'password' => 'required|string|max:100',
         ]);
+
+        if ($denied = $this->confirmPin($request)) {
+            return $denied;
+        }
 
         $user = $request->user();
 
         try {
-            $check = $this->twilio->verify->v2
-                ->services(config('services.twilio.verify_sid'))
-                ->verificationChecks
-                ->create([
-                    'to'   => $request->email,
-                    'code' => $request->code,
-                ]);
-        } catch (\Exception $e) {
-            return response()->json([
-                'error'  => 'Verification check failed.',
-                'detail' => $e->getMessage(),
-            ], 500);
-        }
-
-        if ($check->status !== 'approved') {
-            return response()->json(['error' => 'Invalid or expired code.'], 400);
+            if (! $this->otp->check($request->email, $request->code)) {
+                return response()->json(['error' => 'Invalid or expired code.'], 400);
+            }
+        } catch (OtpUnavailableException) {
+            return $this->otpUnavailable();
         }
 
         $user->email             = $request->email;
@@ -247,6 +260,7 @@ class UserController extends Controller
         $user->save();
 
         $this->stampCooldown($user, 'email');
+        $this->afterKeyChange($request);
 
         return response()->json([
             'message'            => 'Email updated successfully.',
@@ -255,17 +269,23 @@ class UserController extends Controller
         ]);
     }
 
-    // ── Send phone OTP ────────────────────────────────────────────────────────
-
     public function sendPhoneOtp(Request $request)
     {
         $request->validate([
-            'phone' => 'required|string|unique:users,phone',
+            'phone'    => 'required|string|max:25',
+            'password' => 'required|string|max:100',
         ]);
 
-        $user = $request->user();
+        if ($denied = $this->confirmPin($request)) {
+            return $denied;
+        }
 
-        $remaining = $this->cooldownDaysRemaining($user, 'phone');
+        $phone = Phone::normalize($request->phone);
+        if (! $phone || $this->phoneTaken($phone, $request->user()->id)) {
+            return response()->json(['error' => 'This phone number cannot be used.'], 422);
+        }
+
+        $remaining = $this->cooldownDaysRemaining($request->user(), 'phone');
         if ($remaining > 0) {
             return response()->json([
                 'error'          => 'You can only change your phone once every 30 days.',
@@ -274,61 +294,58 @@ class UserController extends Controller
         }
 
         try {
-            $this->twilio->verify->v2
-                ->services(config('services.twilio.verify_sid'))
-                ->verifications
-                ->create($request->phone, 'sms');
-        } catch (\Exception $e) {
-            return response()->json([
-                'error'  => 'Failed to send OTP.',
-                'detail' => $e->getMessage(),
-            ], 500);
+            $this->otp->send($phone, 'sms');
+        } catch (OtpUnavailableException) {
+            return $this->otpUnavailable();
         }
 
         return response()->json(['message' => 'OTP sent to phone.']);
     }
 
-    // ── Verify phone OTP + save ───────────────────────────────────────────────
-
     public function verifyPhoneOtp(Request $request)
     {
         $request->validate([
-            'phone' => 'required|string|unique:users,phone',
-            'code'  => 'required|string',
+            'phone'    => 'required|string|max:25',
+            'code'     => 'required|string|max:10',
+            'password' => 'required|string|max:100',
         ]);
+
+        if ($denied = $this->confirmPin($request)) {
+            return $denied;
+        }
+
+        $phone = Phone::normalize($request->phone);
+        if (! $phone || $this->phoneTaken($phone, $request->user()->id)) {
+            return response()->json(['error' => 'This phone number cannot be used.'], 422);
+        }
 
         $user = $request->user();
 
         try {
-            $check = $this->twilio->verify->v2
-                ->services(config('services.twilio.verify_sid'))
-                ->verificationChecks
-                ->create([
-                    'to'   => $request->phone,
-                    'code' => $request->code,
-                ]);
-        } catch (\Exception $e) {
-            return response()->json([
-                'error'  => 'Verification check failed.',
-                'detail' => $e->getMessage(),
-            ], 500);
+            if (! $this->otp->check($phone, $request->code)) {
+                return response()->json(['error' => 'Invalid or expired OTP.'], 400);
+            }
+        } catch (OtpUnavailableException) {
+            return $this->otpUnavailable();
         }
 
-        if ($check->status !== 'approved') {
-            return response()->json(['error' => 'Invalid or expired OTP.'], 400);
-        }
-
-        $user->phone             = $request->phone;
+        $user->phone             = $phone;
         $user->phone_verified_at = now();
         $user->save();
 
         $this->stampCooldown($user, 'phone');
+        $this->afterKeyChange($request);
 
         return response()->json([
             'message'            => 'Phone updated successfully.',
             'phone'              => $user->phone,
             'phone_last_changed' => $this->getSetting($user, 'phone_last_changed'),
         ]);
+    }
+
+    private function phoneTaken(string $e164, int $exceptUserId): bool
+    {
+        return User::query()->whereIn('phone', Phone::variants($e164))->where('id', '!=', $exceptUserId)->exists();
     }
 
 
