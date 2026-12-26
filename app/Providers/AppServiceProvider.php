@@ -4,6 +4,7 @@ namespace App\Providers;
 
 use App\Contracts\OtpGateway;
 use App\Contracts\VendorGateway;
+use App\Services\InfobipVerifyGateway;
 use App\Services\TwilioVerifyGateway;
 use App\Support\CallPacer;
 use App\Services\VtuNgV1Gateway;
@@ -26,7 +27,10 @@ class AppServiceProvider extends ServiceProvider
         $this->app->bind(CallPacer::class, fn () => CallPacer::real(9));
 
         // One-time codes (signup, PIN reset, changing phone/email). Swap to change provider.
-        $this->app->bind(OtpGateway::class, TwilioVerifyGateway::class);
+        $this->app->bind(OtpGateway::class, fn ($app) => match (config('services.otp.driver')) {
+            'twilio' => $app->make(TwilioVerifyGateway::class),
+            default  => $app->make(InfobipVerifyGateway::class),
+        });
 
         // The vendor behind purchases, chosen by VTU_DRIVER ("v1" = api.vtu.ng, "v2" = legacy
         // wp-json API). Add another class here to change vendor.
