@@ -47,7 +47,7 @@ return [
     |
     */
 
-    'expiration' => null,
+    'expiration' => (int) env('SANCTUM_EXPIRATION', 43200), // minutes (30 days); tokens issued earlier stop working too
 
     /*
     |--------------------------------------------------------------------------

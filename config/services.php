@@ -34,6 +34,30 @@ return [
             'channel' => env('SLACK_BOT_USER_DEFAULT_CHANNEL'),
         ],
     ],
+    // Which provider sends one-time codes: "infobip" (default) or "twilio".
+    'otp' => [
+        'driver' => env('OTP_DRIVER', 'infobip'),
+    ],
+
+    // Infobip 2FA API. Create the application and message template once with
+    // `php artisan infobip:setup`, then put the ids it prints in .env.
+    'infobip' => [
+        // Account-specific, shown on the Infobip portal home page, e.g. https://xxxxx.api.infobip.com
+        'base_url'         => env('INFOBIP_BASE_URL'),
+        'api_key'          => env('INFOBIP_API_KEY'),
+        'application_id'   => env('INFOBIP_2FA_APPLICATION_ID'),
+        'sms_message_id'   => env('INFOBIP_2FA_SMS_MESSAGE_ID'),
+        // Optional: only needed for email codes (changing an email address).
+        'email_message_id' => env('INFOBIP_2FA_EMAIL_MESSAGE_ID'),
+        // Must be an alphanumeric sender ID REGISTERED for Nigeria (see README).
+        'sender_id'        => env('INFOBIP_SENDER_ID'),
+        // How long a code stays valid. Keep equal to the application's pinTimeToLive.
+        'pin_ttl_minutes'  => (int) env('INFOBIP_PIN_TTL_MINUTES', 10),
+        // Infobip checks a number is reachable before sending (default on their side). Set true to
+        // keep that; it avoids paying to text dead numbers but may be billed separately: ask Infobip.
+        'number_lookup'    => (bool) env('INFOBIP_NUMBER_LOOKUP', false),
+    ],
+
     'twilio' => [
         'sid'        => env('TWILIO_SID'),
         'token'      => env('TWILIO_AUTH_TOKEN'),

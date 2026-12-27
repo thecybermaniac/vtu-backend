@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\AccountSecurityController;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\NotificationController;
 use App\Http\Controllers\OnboardingController;
@@ -16,14 +17,25 @@ use App\Http\Controllers\UserController;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
-Route::post('/auth/send-phone-otp',   [AuthController::class, 'sendPhoneOtp']);
-Route::post('/auth/verify-phone-otp', [AuthController::class, 'verifyPhoneOtp']);
-Route::post('/auth/complete-signup',  [AuthController::class, 'completeSignup']);
-Route::post('/auth/login',            [AuthController::class, 'login']);
+// Every public auth route is throttled: the login secret is a 6-digit PIN and every OTP costs money.
+Route::post('/auth/send-phone-otp',   [AuthController::class, 'sendPhoneOtp'])->middleware('throttle:otp-send');
+Route::post('/auth/verify-phone-otp', [AuthController::class, 'verifyPhoneOtp'])->middleware('throttle:otp-verify');
+Route::post('/auth/complete-signup',  [AuthController::class, 'completeSignup'])->middleware('throttle:auth-flood');
+Route::post('/auth/login',            [AuthController::class, 'login'])->middleware('throttle:auth-flood');
+Route::post('/auth/password/send-otp', [AuthController::class, 'sendPasswordResetOtp'])->middleware('throttle:otp-send');
+Route::post('/auth/password/reset',    [AuthController::class, 'resetPassword'])->middleware('throttle:otp-verify');
 
 Route::middleware('auth:sanctum')->get('/auth/me', [AuthController::class, 'me']);
 
-Route::middleware('auth:sanctum')->group(function () {
+Route::middleware(['auth:sanctum', 'throttle:api'])->group(function () {
+    Route::post('/auth/logout', [AuthController::class, 'logout']);
+
+    // Devices and PIN
+    Route::get('user/sessions', [AccountSecurityController::class, 'sessions']);
+    Route::delete('user/sessions/{id}', [AccountSecurityController::class, 'revokeSession'])->whereNumber('id');
+    Route::post('user/sessions/revoke-others', [AccountSecurityController::class, 'revokeOthers']);
+    Route::patch('user/password', [AccountSecurityController::class, 'changePassword']);
+
     Route::get('/user/session', fn(Request $request) => response()->json([
         'valid' => true,
         'user'  => $request->user(),
@@ -42,12 +54,12 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::patch('user/address', [UserController::class, 'updateAddress']);
 
     // two-stage: email
-    Route::post('user/email/send-otp',   [UserController::class, 'sendEmailOtp']);
-    Route::post('user/email/verify-otp', [UserController::class, 'verifyEmailOtp']);
+    Route::post('user/email/send-otp',   [UserController::class, 'sendEmailOtp'])->middleware('throttle:otp-send');
+    Route::post('user/email/verify-otp', [UserController::class, 'verifyEmailOtp'])->middleware('throttle:otp-verify');
 
     // two-stage: phone
-    Route::post('user/phone/send-otp',   [UserController::class, 'sendPhoneOtp']);
-    Route::post('user/phone/verify-otp', [UserController::class, 'verifyPhoneOtp']);
+    Route::post('user/phone/send-otp',   [UserController::class, 'sendPhoneOtp'])->middleware('throttle:otp-send');
+    Route::post('user/phone/verify-otp', [UserController::class, 'verifyPhoneOtp'])->middleware('throttle:otp-verify');
 
 
     Route::patch('user/settings', [UserController::class, 'updateSettings']);
